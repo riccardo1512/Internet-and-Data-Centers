@@ -10,6 +10,12 @@ kathara connect <nodo>              # Apre shell del nodo (es: kathara connect r
 kathara list                        # Mostra lab attivi
 kathara wipe -a                     # SALVAVITA: killa tutti i container bloccati
 
+# Immagini Docker in lab.conf (<nodo>[image]="..."):
+#   Router     -> "kathara/frr" (o "kathara/frr:9")
+#   Client/PC  -> "kathara/core"
+#   Web Server -> "kathara/apache"
+#   DNS        -> "kathara/bind:9.11.5"
+
 
 --- 2. HOST & ROUTER (.startup / shell) ---
 # HOST (NO FRR, solo IP e default route):
@@ -317,6 +323,46 @@ router bgp 100
     network 10.0.0.0/16
 !
 ip prefix-list defaultIn permit 0.0.0.0/0
+
+
+
+================================================================================
+                        WEB SERVER (CLIENT-SERVER HTTP)
+================================================================================
+# lab.conf:
+#   client[image]="kathara/core"
+#   server[image]="kathara/apache"
+
+[ SERVER (.startup + pagina HTML) ]
+ip address add 10.0.0.1/24 dev eth0
+# ip route add default via 10.0.0.254   # Se c'e' un router davanti al server
+systemctl start apache2
+
+# Pagina web di default servita da Apache:
+#   server/var/www/html/index.html
+
+[ CLIENT (.startup + test) ]
+ip address add 10.0.0.2/24 dev eth0
+# ip route add default via 10.0.0.254   # Se c'e' un router davanti al client
+
+# Test da shell del client:
+links http://10.0.0.1                   # Browser testuale (usato nelle slide)
+curl http://10.0.0.1                    # Scarica e stampa l'HTML a terminale
+
+[ LOG, MODULI E .htaccess (APACHE2) ]
+tail -f /var/log/apache2/access.log     # Verifica richieste HTTP in arrivo
+tail -f /var/log/apache2/error.log      # Debug errori di configurazione Apache
+
+# Moduli (/etc/apache2/mods-available -> mods-enabled):
+apache2 -l                              # Lista moduli built-in
+a2enmod rewrite                         # Abilita modulo (es: rewrite, proxy, cgi)
+a2dismod <modulo>                       # Disabilita modulo
+systemctl restart apache2               # Richiesto dopo a2enmod / a2dismod
+
+# Configurazione per-directory (/var/www/html/.htaccess):
+#   DirectoryIndex custom.html          # Cambia pagina di default al posto di index.html
+#   Options -Indexes                    # Disabilita listing automatico delle directory
+#   Deny from 10.0.0.5 192.168.0.0/24   # Blocca accesso da specifici IP/subnet
 
 
 
