@@ -11,10 +11,10 @@ kathara list                        # Mostra lab attivi
 kathara wipe -a                     # SALVAVITA: killa tutti i container bloccati
 
 # Immagini Docker in lab.conf (<nodo>[image]="..."):
-#   Router     -> "kathara/frr" (o "kathara/frr:9")
+#   Router     -> "kathara/frr"
 #   Client/PC  -> "kathara/core"
 #   Web Server -> "kathara/apache"
-#   DNS        -> "kathara/bind:9.11.5"
+#   DNS        -> "kathara/bind" (o ":9.11" / ":9.11.5")
 
 
 --- 2. HOST & ROUTER (.startup / shell) ---
