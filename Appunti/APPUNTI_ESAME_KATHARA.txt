@@ -262,6 +262,7 @@ access-list myAggregate permit 100.1.0.0/16
 route-map metricOut permit 10
     match ip address myAggregate
     set metric 10
+route-map metricOut permit 20             # Fa passare tutti gli altri prefissi senza metric!
 
 # Route-Map Inbound: imposta Local-Pref (scegliere l'uscita locale, piu' ALTO vince, default 100):
 route-map localPrefIn permit 10
