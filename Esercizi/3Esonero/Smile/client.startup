@@ -1,0 +1,2 @@
+ip address add 7.7.7.8/25 dev eth0
+ip route add default via 7.7.7.7

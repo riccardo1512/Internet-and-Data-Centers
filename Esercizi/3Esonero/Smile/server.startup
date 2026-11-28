@@ -1,0 +1,4 @@
+ip address add 8.8.8.9/25 dev eth0
+ip route add default via 8.8.8.8
+
+systemctl start apache2
