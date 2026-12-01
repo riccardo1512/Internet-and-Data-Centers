@@ -177,6 +177,9 @@ router bgp 100
     ! Inviare default route a un cliente/stub:
     neighbor 11.0.0.2 default-originate
 
+    ! Route Reflector (sul router RR, evita full-mesh iBGP tra i client):
+    neighbor 2.2.2.2 route-reflector-client
+
     ! Prefisso proprio da annunciare:
     network 100.1.0.0/16
 log file /var/log/frr/frr.log
@@ -209,7 +212,11 @@ log file /var/log/frr/frr.log
 # - Verifica sempre che OGNI link eBGP abbia il 'neighbor' configurato su ENTRAMBI i lati!
 
 
-[ 1. BGP POLICIES: PREFIX-LIST (FILTRO PREFISSI IP) ]
+================================================================================
+                                 BGP POLICIES
+================================================================================
+
+[ 1. PREFIX-LIST (FILTRO PREFISSI IP) ]
 # Sintassi definizioni:
 ip prefix-list <NOME> permit 100.1.0.0/16
 ip prefix-list <NOME> permit 200.1.0.0/16 le 24      # Da /16 fino a /24 comprese
@@ -224,7 +231,7 @@ router bgp 100
     neighbor 11.0.0.2 prefix-list <NOME> out
 
 
-[ 2. BGP POLICIES: AS-PATH ACCESS-LIST (FILTRO PERCORSI AS) ]
+[ 2. AS-PATH ACCESS-LIST (FILTRO PERCORSI AS) ]
 # Sintassi definizioni:
 bgp as-path access-list <NOME> permit <REGEXP>
 bgp as-path access-list <NOME> deny <REGEXP>
@@ -260,24 +267,30 @@ router bgp 100
 # bgp as-path access-list <NOME> permit .*       # Altrimenti scarterai l'intero traffico!
 
 
-[ 3. BGP POLICIES: ROUTE-MAP & ACCESS-LIST (MED, LOCAL-PREF, MANIPOLAZIONE) ]
-# Access-List (usata per selezionare il prefisso da matchare nella route-map):
+[ 3. ROUTE-MAP (MED, AS-PATH PREPEND, LOCAL-PREF, DENY) ]
+# Access-List (seleziona un prefisso da matchare nella route-map):
 access-list myAggregate permit 100.1.0.0/16
 
-# Route-Map Outbound: imposta MED (influenzare l'ingresso altrui, piu' BASSO vince):
+# 3a) MED Outbound (influenza ingresso altrui dallo STESSO AS vicino; piu' BASSO vince):
 route-map metricOut permit 10
     match ip address myAggregate
     set metric 10
-route-map metricOut permit 20             # Fa passare tutti gli altri prefissi senza metric!
+route-map metricOut permit 20             # Fa passare il resto senza modificare la metric!
 
-# Route-Map Inbound: imposta Local-Pref (scegliere l'uscita locale, piu' ALTO vince, default 100):
+# 3b) AS-Path Prepend Outbound (influenza ingresso anche tra AS DIVERSI):
+#     AS 100 aggiunge gia' "100" 1 volta da solo in eBGP; "prepend 100 100" lo allunga di 2
+#     -> il vicino vede "100 100 100" (lunghezza 3). Fare prepend sempre del PROPRIO AS!
+route-map prependOut permit 10
+    set as-path prepend 100 100
+
+# 3c) Local-Preference Inbound (sceglie uscita locale; piu' ALTO vince, default 100):
 route-map localPrefIn permit 10
     set local-preference 150
 
-# Route-Map Deny: scarta cio' che matcha e fa passare il resto:
+# 3d) Route-Map Deny (scarta cio' che matcha e lascia passare il resto):
 route-map filtroTotale deny 10
     match as-path <NOME_ACL>
-route-map filtroTotale permit 20
+route-map filtroTotale permit 20          # OBBLIGATORIO contro il deny implicito finale!
 
 # Applicazione sul vicino:
 router bgp 100
@@ -285,7 +298,105 @@ router bgp 100
     neighbor 11.0.0.2 route-map metricOut out
 
 
-[ ARCHITETTURA: BGP + RIP MULTI-HOMED (LOAD SHARING & REDISTRIBUZIONE) ]
+
+================================================================================
+                        BGP COMMUNITIES (RFC 1997 / 1998)
+================================================================================
+
+[ 1. COSA SONO & FORMATO ]
+# Attributo BGP opzionale TRANSITIVO (un "tag/etichetta") che VIAGGIA dentro i pacchetti
+# BGP UPDATE: chiunque riceva la rotta (iBGP interno o eBGP esterno) puo' leggerlo e filtrarlo.
+# Formato: 32 bit scritti come <local-ASN>:XX (es: 300:1, 3:1).
+# Riservati: 0:0..0:65535 e 65535:0..65535:65535.
+# Una rotta puo' avere PIU' community contemporaneamente (usa 'additive').
+
+
+[ 2. DOVE SI SETTA: 'out' (ESTERNO) vs 'in' (INTERNO) ]
+# SCENARIO A — Tagging ESTERNO ('route-map ... out' -> lo legge il VICINO) [Esame Alien / no-export]:
+#   - Il CLIENTE (AS4 / AS5) setta la community in 'out' verso il provider (AS3).
+#   - Il tag viaggia nel BGP UPDATE (AS4 -> as3r1 -> iBGP -> as3r2).
+#   - Il PROVIDER (AS3) legge il tag ('match community') in 'out' verso AS1/AS2 per filtrare.
+#
+# SCENARIO B — Tagging INTERNO ('route-map ... in' -> lo leggono i MIEI router) [Slide ISP1 / AS300]:
+#   - I vicini mandano annunci normali senza community.
+#   - I MIEI border router di ingresso (C da clienti, D da peer) attaccano il tag in 'in':
+#       C: neighbor <cli> route-map tagCust in   -> set community 300:1
+#       D: neighbor <peer> route-map tagPeer in  -> set community 300:9
+#   - Il tag viaggia via iBGP fino al mio router di uscita E, che lascia uscire solo '300:1'.
+
+
+[ 3. WELL-KNOWN COMMUNITIES (IANA / RFC 1997 / RFC 3765) ]
+#   no-export           (65535:65281) -> NO eBGP (resta dentro l'AS via iBGP; es. leak /24 all'ISP)
+#   no-advertise        (65535:65282) -> NO eBGP e NO iBGP (muore sul router che la riceve)
+#   no-export-subconfed (65535:65283) -> NO fuori dal sub-AS locale (solo BGP Confederations)
+#   no-peer             (65535:65284) -> NO a peer bilaterali/IXP, si' ai provider upstream
+
+
+[ 4. SINTASSI: ATTACCARE UNA COMMUNITY (set community) ]
+ip prefix-list net1 permit 4.4.1.0/24
+ip prefix-list net2 permit 4.4.2.0/24
+ip prefix-list net3 permit 4.4.3.0/24
+
+route-map communityOut permit 10
+    match ip address prefix-list net1
+    set community 3:1                     # Sovrascrive eventuali community esistenti
+route-map communityOut permit 20
+    match ip address prefix-list net2
+    set community 3:2                     # Per aggiungere senza sovrascrivere: set community 3:2 additive
+route-map communityOut permit 30
+    match ip address prefix-list net3
+    set community no-export               # Well-known community (anche: no-advertise)
+route-map communityOut permit 40          # OBBLIGATORIO! Fa passare il resto (es. peering LAN /30)
+
+router bgp 4
+    neighbor 3.4.0.1 route-map communityOut out
+    ! Scenario interno: neighbor <IP_cli> route-map tagCust in
+    ! Nota FRR: send-community e' gia' attivo di default; per rimuovere: set community none
+
+
+[ 5. SINTASSI: DEFINIRE LA COMMUNITY-LIST (seq, OR vs AND) ]
+# 'seq N' e' OPZIONALE (se lo ometti FRR assegna seq 5, 10, 15... in automatico):
+#
+# Singola community:
+bgp community-list standard filterCommunity permit 3:1
+
+# OR logico (righe separate con lo stesso nome -> matcha 3:1 OPPURE 3:2):
+#   bgp community-list standard filterOr seq 5 permit 3:1
+#   bgp community-list standard filterOr seq 10 permit 3:2
+#
+# AND logico (sulla stessa riga -> matcha solo se ha SIA 3:1 SIA 3:2 insieme):
+#   bgp community-list standard filterAnd seq 5 permit 3:1 3:2
+
+
+[ 6. SINTASSI: FILTRARE O MODIFICARE IN BASE ALLA COMMUNITY (match community) ]
+# Caso A — BLOCCA community 3:1, lascia passare il resto (Esame Alien):
+route-map blockCommOut deny 10
+    match community filterCommunity
+route-map blockCommOut permit 20          # OBBLIGATORIO contro il deny implicito!
+
+# Caso B — PERMETTI SOLO community 300:1, blocca tutto il resto (Slide AS 300):
+bgp community-list standard custOnly permit 300:1
+route-map allowCustOut permit 10
+    match community custOnly              # Deny implicito finale blocca 300:9 e il resto!
+
+# Caso C — MODIFICA ATTRIBUTO su community (es. ISP abbassa Local-Pref su 300:50):
+bgp community-list standard lowLp permit 300:50
+route-map setLpByComm permit 10
+    match community lowLp
+    set local-preference 50
+route-map setLpByComm permit 20           # Fa passare il resto con Local-Pref 100!
+
+# Applicazione sul vicino:
+router bgp 3
+    neighbor 1.3.0.1 route-map blockCommOut out
+
+
+
+================================================================================
+                             ARCHITETTURE BGP + IGP
+================================================================================
+
+[ 1. BGP + RIP MULTI-HOMED (LOAD SHARING & REDISTRIBUZIONE) ]
 # Border Router: daemons -> bgpd=yes, ripd=yes
 router rip
     network 100.1.0.0/16
@@ -307,7 +418,7 @@ ip prefix-list mineOutOnly permit 100.1.0.0/17
 ip prefix-list defaultIn permit 0.0.0.0/0
 
 
-[ ARCHITETTURA: BGP + OSPF GATEWAY (DEFAULT ROUTE IN OSPF) ]
+[ 2. BGP + OSPF GATEWAY (DEFAULT ROUTE IN OSPF) ]
 # Gateway Router: daemons -> bgpd=yes, ospfd=yes
 interface eth1
     ospf cost 10
@@ -374,7 +485,9 @@ systemctl restart apache2               # Richiesto dopo a2enmod / a2dismod
 # --- BGP ---
 show ip bgp summary                 # Stato sessioni: se PfxRcd e' numero = UP; Active/Idle = DOWN
 show ip bgp                         # Tabella BGP: * = valida, > = best path installata in Zebra
-show ip bgp <NET/MASK>              # Dettagli rotta (AS-Path esatto, MED, Local-Pref)
+show ip bgp <NET/MASK>              # Dettagli rotta (AS-Path esatto, MED, Local-Pref, Community)
+show ip bgp community               # Tutti i prefissi con almeno una community associata
+show ip bgp community <X:Y>         # Solo i prefissi taggati con la community X:Y (es: 3:1 o no-export)
 show ip bgp neighbor <IP> advertised-routes # Prefissi annunciati a quel vicino
 show ip bgp neighbor <IP> routes    # Prefissi ricevuti da quel vicino
 
